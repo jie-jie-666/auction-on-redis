@@ -1,0 +1,123 @@
+# ============================================================
+# 【文章 27-18】GitHub Actions CI：push/PR 到 main 自动执行质量关卡。
+# 主关卡：mvn verify（编译 + *Test 单元 + *IT 集成 + JaCoCo 0.80 门禁
+#   + fat jar 打包），测试自包含——embedded-redis 在测试 JVM 旁拉起
+#   真实 redis-server（linux 二进制内置于 jar），不依赖任何外部服务。
+# 为什么 CI 必须与本地同一条命令：关卡只有一处定义（pom），
+#   CI 另写一套脚本必然漂移，"本地能过 CI 挂"的排查成本全来自漂移。
+# 四问（方案级）：
+#   为什么每次 push/PR 都跑？——缺陷发现越晚修复成本指数上升；
+#     PR 门禁让坏代码进不了 main，主干永远可发布。
+#   为什么失败也要上传报告（if: always()）？——失败现场才是报告的价值
+#     所在：只在全绿上传等于"体检报告只发给健康的人"。
+#   替代方案边界：自建 Jenkins/GitLab CI 在内网合规场景更优；
+#     GitHub Actions 与仓库零集成成本，公开项目首选。
+# ============================================================
+name: CI
+
+# 触发器：push 到 main（合入后验证）+ 以 main 为目标的 PR（合入前门禁）。
+# 两个时机缺一不可：只跑 push 则坏代码已进主干；只跑 PR 则直推绕过门禁。
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  build:
+    # ubuntu-latest：与生产 Ubuntu 24.04 同族，路径/工具链行为最接近。
+    runs-on: ubuntu-latest
+    # 本仓库是多模块工作区，auction-lab 是子目录：
+    # 所有 run 步骤统一在该目录下执行，路径不用每步重复写。
+    defaults:
+      run:
+        working-directory: auction-lab
+
+    # services：与 job 同网络的伴生容器。redis:8.2 只服务可选 external
+    # 集成步骤——主关卡 verify 用内嵌 Redis 自包含，不用它。
+    # ports 把容器 6379 映射到 runner 宿主 localhost:6379（job 直接跑在
+    # runner 上时按此访问）；health-cmd 让 Actions 等 Redis 真正就绪
+    # 再开始步骤——容器启动≠可服务，不等就绪的 external 步骤会闪断。
+    services:
+      redis:
+        image: redis:8.2
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+
+    steps:
+      # checkout@v4：拉取代码。CI 的第一步永远是"拿到与触发事件一致的
+      # 代码快照"，v4 默认 fetch-depth=1 浅克隆，够用且最快。
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # setup-java@v4：装 JDK 21（temurin 发行版，与本地 D:\software\jdk21
+      # 及 Dockerfile 的 eclipse-temurin 同源，三处构建行为一致）。
+      # cache: maven 按 pom 哈希缓存 ~/.m2——依赖不变时下载层直接命中，
+      # 构建提速数倍；cache-dependency-path 指向子目录 pom 保证哈希正确。
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          java-version: '21'
+          distribution: 'temurin'
+          cache: 'maven'
+          cache-dependency-path: auction-lab/pom.xml
+
+      # 主关卡：mvn -B -ntp verify。
+      # -B 批处理（无交互）、-ntp 不刷传输进度（日志可读）；
+      # verify 一条命令包办 Surefire(*Test)/Failsafe(*IT)/JaCoCo 门禁/打包，
+      # 任何一环失败本步骤非零退出，整个 job 标红——这就是质量门禁。
+      # 不设任何 REDIS_* 环境变量：主关卡的内嵌 Redis 自包含，
+      # ExternalRedisGuard 检测不到 REDIS_HOST 会体面跳过 external 类。
+      - name: Verify (unit + integration + coverage gate + package)
+        run: mvn -B -ntp verify
+
+      # 可选 external 集成预检：把测试指向 service 容器的真实 Redis 8.2。
+      # 透传机制（已读 pom 核实）：Surefire 会把 mvn 命令行 -D 系统属性
+      #   透传给 fork 的测试 JVM，-Dspring.profiles.active=external 即可
+      #   激活 application-external.yml（host/port/password 走 env，db15
+      #   隔离）；pom 冻结无需任何改动。
+      # env 指向 service：REDIS_HOST=localhost REDIS_PORT=6379（无密码，
+      #   service 容器未设 requirepass；REDIS_PASSWORD 置空串，external
+      #   模板缺省即空）。ExternalRedisGuard 在不可达时自动 skip 不红。
+      # continue-on-error: true 的如实说明：本步骤是信息性预检——
+      #   external 实测的主战场在云端 8.2（版本矩阵/模块证据由集成任务
+      #   采集），CI service 仅验证"真实 8.2 上测试设施可用"；其失败不拦
+      #   主产物，主关卡 verify 才是发布门禁。
+      - name: External integration precheck (service Redis 8.2, informational)
+        continue-on-error: true
+        env:
+          REDIS_HOST: localhost
+          REDIS_PORT: '6379'
+          REDIS_PASSWORD: ''
+        run: mvn -B -ntp test "-Dspring.profiles.active=external"
+
+      # 报告上传：if: always() 保证失败也上传——失败现场才是报告的价值。
+      # surefire-reports=单元测试明细，failsafe-reports=集成测试明细，
+      # site/jacoco=覆盖率 HTML/XML（门禁判定依据，可下载复盘哪些行没覆盖）。
+      # retention-days 14：报告是排障证据不是长期资产，两周足够回溯。
+      - name: Upload test & coverage reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-reports
+          path: |
+            auction-lab/target/surefire-reports
+            auction-lab/target/failsafe-reports
+            auction-lab/target/site/jacoco
+          retention-days: 14
+
+      # 产物上传：只在主关卡全绿（success()）时上传 fat jar——
+      # 坏包不进产物库，与 Dockerfile 不 skipTests 是同一条底线。
+      # 下载即可走 deploy.sh 发布，CI 与 CD 的交接物就是这个 jar。
+      - name: Upload executable jar
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: gavel-auction-jar
+          path: auction-lab/target/gavel-auction-1.0.0.jar
+          retention-days: 14

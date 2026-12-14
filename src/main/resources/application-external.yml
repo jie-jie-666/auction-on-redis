@@ -1,0 +1,21 @@
+# ============================================================
+# 【文章 27-16】external profile：云端真实 Redis 实测专用。
+# 激活方式：--spring.profiles.active=external（或测试里 @ActiveProfiles）。
+#
+# 隔离与清理纪律（必须遵守）：
+# 1) database=15：实测数据独占 15 号库，与业务库物理隔离；
+# 2) 所有实测键一律 RedisKeyConstants.TEST_PREFIX + runId + ":*"，
+#    runId 每次运行随机生成，多人/多次实测互不踩踏；
+# 3) 收尾用 TestKeyCleanup：SCAN MATCH ... COUNT 500 分批 → UNLINK，
+#    只删自己 runId 的键；
+# 4) 严禁 FLUSHDB/FLUSHALL（会清掉别人的数据）、严禁 KEYS *
+#    （O(N) 阻塞主线程，生产大库上是事故级操作）。
+# ============================================================
+spring:
+  data:
+    redis:
+      # 连接坐标全部环境变量注入，缺省值仅兜底；真实地址/密码不落地到仓库
+      host: ${REDIS_HOST:localhost}
+      port: ${REDIS_PORT:16379}
+      password: ${REDIS_PASSWORD:}
+      database: 15

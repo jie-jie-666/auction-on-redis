@@ -1,0 +1,278 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+
+    <!-- ============================================================
+         gavel-auction：落槌拍卖行在线竞拍（虚构场景，与任何真实业务无关）
+         【文章 27-18】构建声明：本文件是整套质量关卡的入口。
+         - parent 继承 spring-boot-starter-parent：统一管理数百个依赖版本
+           （BOM 机制），子模块声明依赖时不写版本号，避免版本漂移。
+         - Surefire 跑单元测试（*Test）、Failsafe 跑集成测试（*IT）、
+           JaCoCo 统计覆盖率并执行质量门禁，任何一环失败构建即失败。
+         ============================================================ -->
+    <parent>
+        <groupId>org.springframework.boot</groupId>
+        <artifactId>spring-boot-starter-parent</artifactId>
+        <version>3.5.16</version>
+        <relativePath/>
+    </parent>
+
+    <groupId>com.example.gavel</groupId>
+    <artifactId>gavel-auction</artifactId>
+    <version>1.0.0</version>
+    <name>gavel-auction</name>
+    <description>落槌拍卖行在线竞拍：Redis 全景实战（缓存/锁/数据结构/消息/会话/异步编排）</description>
+
+    <properties>
+        <!-- 【文章 27-18】JDK 21：Boot 3.5 的最低要求是 17，这里用 21
+             以获得虚拟线程、模式匹配等现代语法支持 -->
+        <java.version>21</java.version>
+        <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
+        <project.reporting.outputEncoding>UTF-8</project.reporting.outputEncoding>
+        <!-- 【文章 27-18】覆盖率门禁阈值抽成属性：默认 0.80（行覆盖率不低于 80%）；
+             命令行 -Dcoverage.line.minimum=0.99 可临时抬高阈值，
+             用来验证"门禁真的会拦下不达标的构建" -->
+        <coverage.line.minimum>0.80</coverage.line.minimum>
+        <!-- 【文章 27-16】Redisson 版本：3.52.0 捆绑 redisson-spring-data-35，
+             与 Spring Boot 3.5.x 的 Spring Data Redis 3.5 线精确匹配。
+             Redisson 官方按 Spring Data 版本分模块（-33/-34/-35...），
+             选错模块会在运行期抛 NoSuchMethodError，这里锁定 3.52.0 -->
+        <redisson.version>3.52.0</redisson.version>
+        <!-- 【文章 27-16】embedded-redis：测试期在 JVM 内拉起真实 redis-server
+             二进制（Windows 内置 5.0.14），免安装、免 Docker -->
+        <embedded-redis.version>1.4.4</embedded-redis.version>
+    </properties>
+
+    <dependencies>
+        <!-- 【文章 27-16】Web 层：内嵌 Tomcat + Spring MVC，提供 REST 接口。
+             没有它应用只能跑命令行逻辑，无法承接 HTTP 请求 -->
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-web</artifactId>
+        </dependency>
+        <!-- 【文章 27-16】数据访问层：JdbcTemplate + DataSource 事务管理。
+             拍品/出价/订单的持久化底座，也是 @Transactional 的支撑 -->
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-jdbc</artifactId>
+        </dependency>
+        <!-- 【文章 27-16】Redis 主力 starter：自动装配 Lettuce 连接工厂 +
+             RedisTemplate/StringRedisTemplate。注意 Redisson starter 内部
+             排除了 lettuce-core，这里显式声明保证 Lettuce 仍在类路径，
+             双客户端（Lettuce 模板 + Redisson 分布式对象）共存 -->
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-data-redis</artifactId>
+        </dependency>
+        <!-- 【文章 27-16】参数校验：@Valid/@NotBlank 等 Bean Validation 注解的
+             运行时实现（Hibernate Validator）。缺了它注解只是摆设不生效 -->
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-validation</artifactId>
+        </dependency>
+        <!-- 【文章 27-16】AOP starter：@Aspect/@Around 注解式切面需要 aspectjweaver
+             （starter-aop 带入 spring-aop + aspectjweaver，版本走 parent BOM 不写死）。
+             仅 spring-aop 时只能用原生 MethodInterceptor+Advisor 等效写法——
+             两条路线等价（同为运行期动态代理织入），本工程生产用注解式、
+             演示层保留原生对照。背景：M1 实测冻结 pom 缺 aspectjweaver
+             导致 @Aspect 无法编译，leader 裁定最小解冻补入本依赖 -->
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-aop</artifactId>
+        </dependency>
+        <!-- 【文章 27-18】运维端点：/actuator/health 健康检查，
+             部署脚本与负载均衡靠它判断进程存活 -->
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-actuator</artifactId>
+        </dependency>
+        <!-- 【文章 27-16】Spring Session + Redis：把 HttpSession 从单机内存
+             挪到 Redis，多实例部署时登录态共享；配合 namespace 隔离键空间 -->
+        <dependency>
+            <groupId>org.springframework.session</groupId>
+            <artifactId>spring-session-data-redis</artifactId>
+        </dependency>
+        <!-- 【文章 27-16】 commons-pool2：Lettuce 连接池的底层实现。
+             application.yml 配了 lettuce.pool 就必须有这个 jar，
+             否则池配置静默失效（每次操作新建连接，性能骤降） -->
+        <dependency>
+            <groupId>org.apache.commons</groupId>
+            <artifactId>commons-pool2</artifactId>
+        </dependency>
+        <!-- 【文章 27-16】spring-security-crypto：只要 BCryptPasswordEncoder
+             这一个类，不引入整套 Spring Security 过滤器链。
+             版本走 Boot BOM 仲裁，与框架其余部分保持一致 -->
+        <dependency>
+            <groupId>org.springframework.security</groupId>
+            <artifactId>spring-security-crypto</artifactId>
+        </dependency>
+        <!-- 【文章 27-16】Redisson starter：分布式锁/限流器/信号量/延时队列等
+             高级分布式对象。自动装配读取 spring.data.redis.* 属性，
+             并以 RedissonConnectionFactory 接管 Spring Data Redis 连接 -->
+        <dependency>
+            <groupId>org.redisson</groupId>
+            <artifactId>redisson-spring-boot-starter</artifactId>
+            <version>${redisson.version}</version>
+        </dependency>
+        <!-- 【文章 27-18】H2 内存数据库（MySQL 兼容模式）：开发与测试免安装。
+             runtime 作用域 = 编译主代码不需要它，运行时才加载驱动 -->
+        <dependency>
+            <groupId>com.h2database</groupId>
+            <artifactId>h2</artifactId>
+            <scope>runtime</scope>
+        </dependency>
+        <!-- 【文章 27-18】MySQL 驱动：生产 profile 使用；同样 runtime 作用域 -->
+        <dependency>
+            <groupId>com.mysql</groupId>
+            <artifactId>mysql-connector-j</artifactId>
+            <scope>runtime</scope>
+        </dependency>
+        <!-- 【文章 27-18】测试套餐：JUnit 5 + Mockito + AssertJ + Spring Test -->
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-test</artifactId>
+            <scope>test</scope>
+        </dependency>
+        <!-- 【文章 27-16】embedded-redis：测试期真实 redis-server 进程。
+             必须排除它传递的 jedis 3.8.0：Boot BOM 管理的 jedis 是 5.x 线，
+             两条 jedis 同时在类路径会造成版本仲裁混乱与 API 不兼容 -->
+        <dependency>
+            <groupId>com.github.codemonstur</groupId>
+            <artifactId>embedded-redis</artifactId>
+            <version>${embedded-redis.version}</version>
+            <scope>test</scope>
+            <exclusions>
+                <exclusion>
+                    <groupId>redis.clients</groupId>
+                    <artifactId>jedis</artifactId>
+                </exclusion>
+            </exclusions>
+        </dependency>
+    </dependencies>
+
+    <build>
+        <plugins>
+            <!-- 【文章 27-18】dependency:properties：把每个依赖的本地仓库路径
+                 暴露为 ${groupId:artifactId:type} 属性（initialize 阶段）。
+                 用途：下方 Surefire/Failsafe 的 -javaagent:${org.mockito:mockito-core:jar}
+                 需要真实 jar 路径——不跑这个目标属性不会被解析，
+                 fork JVM 直接报 Error opening zip file（实测踩坑） -->
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-dependency-plugin</artifactId>
+                <executions>
+                    <execution>
+                        <id>expose-dependency-paths</id>
+                        <phase>initialize</phase>
+                        <goals>
+                            <goal>properties</goal>
+                        </goals>
+                    </execution>
+                </executions>
+            </plugin>
+            <!-- 【文章 27-18】Surefire：绑定 test 阶段，跑单元测试（*Test）。
+                 版本由 Boot 父 POM 统一管理，这里只声明命名规则：
+                 只把 *Test 当作单元测试，*IT 留给 Failsafe -->
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-surefire-plugin</artifactId>
+                <configuration>
+                    <includes>
+                        <include>**/*Test.java</include>
+                    </includes>
+                    <!-- @{argLine} 晚绑定接住 JaCoCo 注入的探针参数（${argLine}
+                         是早绑定，在 JaCoCo 设置属性前就固化会丢探针）；
+                         -javaagent:mockito-core 把 Mockito 以静态 agent 加载：
+                         JDK 21+ 警告动态自附着、未来 JDK 将默认禁止，
+                         路径用 Boot 父 POM 的依赖属性定位本地仓库 jar；
+                         -Xmx512m 给测试 fork 限堆，防低内存机器 malloc 失败；
+                         三个 encoding 参数统一 UTF-8：Windows 默认 GBK，
+                         不显式指定会导致中文断言消息与日志乱码 -->
+                    <argLine>@{argLine} -javaagent:${org.mockito:mockito-core:jar} -Xmx512m -Dfile.encoding=UTF-8 -Dstdout.encoding=UTF-8 -Dstderr.encoding=UTF-8</argLine>
+                </configuration>
+            </plugin>
+            <!-- 【文章 27-18】Failsafe：绑定 integration-test / verify 阶段，
+                 跑集成测试（*IT）。与 Surefire 的关键区别：测试失败不立刻中断
+                 构建，先走完 post-integration-test（给清理资源的机会），
+                 到 verify 阶段才汇总判定失败 -->
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-failsafe-plugin</artifactId>
+                <configuration>
+                    <includes>
+                        <include>**/*IT.java</include>
+                    </includes>
+                    <!-- 与 Surefire 同理：接住探针参数、Mockito 静态 agent、限堆、统一 UTF-8 -->
+                    <argLine>@{argLine} -javaagent:${org.mockito:mockito-core:jar} -Xmx512m -Dfile.encoding=UTF-8 -Dstdout.encoding=UTF-8 -Dstderr.encoding=UTF-8</argLine>
+                </configuration>
+                <executions>
+                    <execution>
+                        <goals>
+                            <goal>integration-test</goal>
+                            <goal>verify</goal>
+                        </goals>
+                    </execution>
+                </executions>
+            </plugin>
+            <!-- 【文章 27-18】JaCoCo：覆盖率统计 + 质量门禁。
+                 prepare-agent 在测试 JVM 启动前注入探针（字节码插桩），
+                 report 汇总生成人类可读报告，check 按阈值判定通过/失败 -->
+            <plugin>
+                <groupId>org.jacoco</groupId>
+                <artifactId>jacoco-maven-plugin</artifactId>
+                <version>0.8.13</version>
+                <configuration>
+                    <excludes>
+                        <!-- 启动类只有 main 方法，集成测试已覆盖其装配职责，
+                             不计入覆盖率统计，避免无意义的数字游戏 -->
+                        <exclude>com/example/gavel/GavelAuctionApplication.class</exclude>
+                    </excludes>
+                </configuration>
+                <executions>
+                    <execution>
+                        <id>prepare-agent</id>
+                        <goals>
+                            <goal>prepare-agent</goal>
+                        </goals>
+                    </execution>
+                    <execution>
+                        <id>report</id>
+                        <phase>verify</phase>
+                        <goals>
+                            <goal>report</goal>
+                        </goals>
+                    </execution>
+                    <execution>
+                        <id>coverage-gate</id>
+                        <phase>verify</phase>
+                        <goals>
+                            <goal>check</goal>
+                        </goals>
+                        <configuration>
+                            <rules>
+                                <rule>
+                                    <element>BUNDLE</element>
+                                    <limits>
+                                        <limit>
+                                            <counter>LINE</counter>
+                                            <value>COVEREDRATIO</value>
+                                            <minimum>${coverage.line.minimum}</minimum>
+                                        </limit>
+                                    </limits>
+                                </rule>
+                            </rules>
+                        </configuration>
+                    </execution>
+                </executions>
+            </plugin>
+            <!-- 【文章 27-18】repackage：把业务类 + 全部依赖打进可执行 fat jar，
+                 部署侧 java -jar 一条命令即可运行 -->
+            <plugin>
+                <groupId>org.springframework.boot</groupId>
+                <artifactId>spring-boot-maven-plugin</artifactId>
+            </plugin>
+        </plugins>
+    </build>
+</project>

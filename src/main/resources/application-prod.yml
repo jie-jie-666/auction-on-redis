@@ -1,0 +1,52 @@
+# ============================================================
+# 【文章 27-18】prod profile：生产配置模板（声明式，不含任何真实凭证）。
+# 所有敏感项走环境变量占位：CHANGE_ME 仅提示"部署时必须注入真实值"，
+# 真实值放在服务器侧的环境文件（不进仓库），本模板可安全提交。
+# 激活方式：--spring.profiles.active=prod
+# ============================================================
+spring:
+  datasource:
+    # CHANGE_ME：部署时注入真实 MySQL 连接串/账号/密码（环境变量 DB_URL 等）
+    url: ${DB_URL}
+    username: ${DB_USERNAME}
+    password: ${DB_PASSWORD}
+    driver-class-name: com.mysql.cj.jdbc.Driver
+
+  sql:
+    init:
+      # 生产库结构由发布流程管理，应用启动不做 DDL/种子灌入，
+      # 防止重启误刷数据；never 是生产模板的既定纪律
+      mode: never
+
+  data:
+    redis:
+      # CHANGE_ME：部署时注入真实 Redis 坐标（环境变量 REDIS_HOST 等）
+      host: ${REDIS_HOST}
+      port: ${REDIS_PORT}
+      password: ${REDIS_PASSWORD}
+      database: 0
+      timeout: 5s
+      lettuce:
+        pool:
+          max-active: 16
+          max-idle: 16
+          min-idle: 4
+          max-wait: 2s
+
+  session:
+    redis:
+      namespace: gavel:session
+    timeout: 30m
+
+server:
+  port: 8080
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info
+
+logging:
+  level:
+    com.example.gavel: INFO

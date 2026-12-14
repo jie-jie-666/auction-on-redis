@@ -1,0 +1,70 @@
+# ============================================================
+# 【文章 27-16】gavel-auction 默认配置（本地开发 / 自动化测试）
+# 数据库走 H2 内存库（MySQL 兼容模式），Redis 默认指向本机 6379；
+# 测试侧由 EmbeddedRedisContextInitializer 动态覆盖 host/port 到
+# 随机端口的内嵌 redis-server，本文件无需为测试改动。
+# ============================================================
+spring:
+  application:
+    # 应用名：进入日志 MDC 与 actuator info，多服务排查时标识来源
+    name: gavel-auction
+
+  datasource:
+    # 【文章 27-16】H2 内存库 + MySQL 兼容模式：
+    # MODE=MySQL 让 AUTO_INCREMENT/反引号等 MySQL 语法可用，
+    # DB_CLOSE_DELAY=-1 防止最后一个连接关闭即清库（连接池切换瞬间会丢数据），
+    # DATABASE_TO_LOWER=TRUE 表名统一小写，与 MySQL 大小写习惯对齐
+    url: jdbc:h2:mem:gavel;MODE=MySQL;DB_CLOSE_DELAY=-1;DATABASE_TO_LOWER=TRUE
+    username: sa
+    password: ""
+    driver-class-name: org.h2.Driver
+
+  sql:
+    init:
+      # 【文章 27-16】启动即建表 + 灌种子数据：schema 与 data 分离，
+      # encoding 必须显式 UTF-8——Windows 默认 GBK，不指定则中文种子数据乱码
+      schema-locations: classpath:schema.sql
+      data-locations: classpath:data.sql
+      encoding: UTF-8
+
+  data:
+    redis:
+      host: localhost
+      port: 6379
+      database: 0
+      # 命令超时：超过 5s 未响应即抛异常，防止慢命令拖死调用线程
+      timeout: 5s
+      lettuce:
+        # 【文章 27-16】Lettuce 连接池。两个易错点：
+        # 1) 池实现依赖 commons-pool2，pom 缺 jar 则本节配置静默失效；
+        # 2) 客户端是 Lettuce 就必须配 lettuce.pool——配成 jedis.pool
+        #    属无效配置反例：属性绑定不到任何客户端，池参数全部落空。
+        pool:
+          max-active: 8
+          max-idle: 8
+          min-idle: 0
+          # -1ms = 借连接无限等待；生产可按延迟预算改为有限值快速失败
+          max-wait: -1ms
+
+  session:
+    # 【文章 27-16】Spring Session 落 Redis：多实例共享登录态。
+    # namespace 与 RedisKeyConstants.SESSION_NAMESPACE 保持一致，
+    # 键形如 gavel:session:sessions:<id>，与其他业务键天然隔离
+    redis:
+      namespace: gavel:session
+    timeout: 30m
+
+server:
+  port: 8080
+
+management:
+  endpoints:
+    web:
+      exposure:
+        # 【文章 27-18】只暴露 health/info：env/beans 等端点会泄漏配置细节，
+        # 生产最小暴露面原则，其余端点按需再开
+        include: health,info
+
+logging:
+  level:
+    com.example.gavel: INFO

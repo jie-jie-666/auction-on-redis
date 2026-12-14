@@ -1,0 +1,97 @@
+# ============================================================
+# 【文章 27-18】systemd 服务单元：把 java 进程交给操作系统托管。
+# 作用：开机自启、崩溃自动拉起、统一日志、标准化启停命令。
+# 没有它：进程挂了没人知道，机器重启服务就消失，日志散落各处，
+#   启停靠手敲 nohup/kill，每次操作都是一次事故机会。
+# 四问（方案级）：
+#   为什么用 systemd 而不是 nohup+脚本？——systemd 是 Ubuntu 24.04 的
+#     1 号进程原生监管器：进程退出即感知、按策略拉起、日志进 journald、
+#     开机依赖排序（网络/数据库就绪后再起应用），这些 nohup 全都没有。
+#   替代方案边界：容器编排（Kubernetes/Docker Swarm）在多实例弹性伸缩、
+#     滚动发布、跨机调度上更优；单机单实例场景 systemd 更轻更直接，
+#     本模板面向单机部署，多实例时迁移到编排层。
+#   为什么非 root？——进程被攻破时攻击者只拿到 gavel 账号权限，
+#     读不了 /etc/shadow、装不了系统级后门，损失面最小。
+# 安装位置：/etc/systemd/system/gavel.service
+# 安装命令：sudo systemctl daemon-reload && sudo systemctl enable --now gavel
+# ============================================================
+
+[Unit]
+Description=Gavel Auction Service (fictional auction demo)
+# Wants+After 网络就绪目标：数据库/Redis 可能在另一台机器上，
+# 网络没就绪就启动会让连接池初始化失败。Wants 是弱依赖（网络目标失败
+# 不连带本服务失败），After 只排顺序——两者必须成对写，只写 After
+# 不会把 network-online.target 拉进本次启动事务。
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+# Type=exec：进程完成 fork+exec 即视为"已启动"。
+# 为什么不用 Type=notify（云端实测踩坑，必须写进注释）：
+#   notify 类型要求主进程主动调 sd_notify 发送 READY=1，systemd 收到才判启动成功。
+#   Spring Boot 应用不实现 sd_notify 协议；官方 Redis 8.2 deb 的二进制虽然支持，
+#   但也必须在 redis.conf 显式 supervised systemd 才会发 READY=1——
+#   否则 Type=notify 单元等不到通知，直接判 Result: protocol 失败并杀掉进程，
+#   Restart=always 场景下 5 次循环触发 systemd 限流（Start request repeated too quickly），
+#   解除限流要 systemctl reset-failed。Java 侧同理：不发通知就用 notify 类型必挂，
+#   所以这里用 exec，Redis 侧模板用 supervised systemd + notify 配套。
+Type=exec
+# 专用低权限账号运行，绝不用 root。账号预先创建：
+#   sudo useradd --system --home-dir /opt/gavel --shell /usr/sbin/nologin gavel
+# --system 建系统账号（无登录 shell、UID 落在系统区间），nologin 禁止交互登录。
+User=gavel
+Group=gavel
+# 工作目录：相对路径（如日志、临时文件）的落点，固定在应用根目录便于排查。
+WorkingDirectory=/opt/gavel
+# 敏感配置从环境文件注入（模板见 gavel.env.example）。真实文件 600 权限、
+# 属主 gavel、不入库。前缀 - 表示"文件缺失不阻止启动"——这里故意不加 -：
+# 缺了环境文件 prod 占位符必然解析失败，让 systemd 在启动前就报明确错误，
+# 比应用启动到一半抛 Could not resolve placeholder 更好定位。
+EnvironmentFile=/opt/gavel/config/gavel.env
+# ExecStart 三要素：
+# 1. $JVM_OPTS：systemd 对不带引号的 $VAR 做"按空白拆词"展开，
+#    环境文件里的整串 JVM 参数在这里变成多个独立 argv（这正是我们要的）。
+# 2. /opt/gavel/current/app.jar：current 是指向 releases/<时间戳> 的符号链接，
+#    发布脚本只切换链接即可换版本/回滚，unit 文件永远不用改。
+# 3. --spring.profiles.active=prod 激活全 env 占位的生产配置；
+#    --server.address=127.0.0.1 让应用只监听回环——公网唯一入口是 Nginx，
+#    8080 不暴露到外网（云安全组/防火墙之外的第二道纵深防御）。
+ExecStart=/usr/bin/java $JVM_OPTS -jar /opt/gavel/current/app.jar --spring.profiles.active=prod --server.address=127.0.0.1
+# 崩溃/异常退出后自动拉起；on-failure 只在"非正常退出"时重启，
+# 管理员 systemctl stop 的正常停止不会被拉起（always 会连正常停止也拉起，
+# 造成"停不掉"的运维困惑）。RestartSec=10 给 10 秒冷却，
+# 防止启动即崩的缺陷版本疯狂重启刷爆日志、吃满 CPU。
+Restart=on-failure
+RestartSec=10
+# SIGTERM 触发 Spring 优雅停机；JVM 收到 SIGTERM 的退出码是 143（128+15）。
+# 不声明 SuccessExitStatus=143 的后果：每次正常停机都被 systemd 记为
+# failed（Result: exit-code），监控误报、Restart 策略误触发。
+SuccessExitStatus=143
+# 停机总预算 30 秒：必须大于应用内优雅停机等待上限 20 秒
+# （spring.lifecycle.timeout-per-shutdown-phase=20s，等在途请求处理完）。
+# 设得比应用内等待短的后果：请求还在收尾就被 SIGKILL 强杀，
+# 客户端收到连接重置，优雅停机形同虚设。超时后 systemd 才发 SIGKILL 兜底。
+TimeoutStopSec=30
+# 标准输出与错误统一交 journald：journalctl -u gavel 一条命令看全部日志，
+# 自带时间戳/轮转/按单元过滤。不配日志落盘的后果：nohup.out 无限膨胀
+# 吃满磁盘，或者日志直接丢失无从排查。
+StandardOutput=journal
+StandardError=journal
+# journald 里的单元标识：journalctl -t gavel 也能按此标签过滤。
+SyslogIdentifier=gavel
+# ---- 安全加固（纵深防御，每项都限制被攻破后的破坏面）----
+# 禁止进程及其子进程再获得新特权（setuid 位失效），堵死提权路径。
+NoNewPrivileges=true
+# /usr /boot /etc 只读：即使进程被攻破也改不了系统二进制与配置。
+ProtectSystem=full
+# /home /root 不可见：业务进程不需要任何用户家目录。
+ProtectHome=true
+# 独立 /tmp 命名空间：与其他服务的临时文件互相不可见，防临时文件竞态攻击。
+PrivateTmp=true
+# 文件描述符上限：默认 1024 在高并发下会 Too many open files
+# （每个 TCP 连接/每个 jar 内嵌资源都占 fd），65536 给足余量。
+LimitNOFILE=65536
+
+[Install]
+# enable 后挂到多用户目标：开机自启。不写 [Install] 的单元无法 enable。
+WantedBy=multi-user.target
